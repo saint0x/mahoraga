@@ -1,9 +1,11 @@
+import type Database from "better-sqlite3";
+import type { KVClient } from "./storage/kv/client";
+import type { R2Client } from "./storage/r2/client";
+
 export interface Env {
-  DB: D1Database;
-  CACHE: KVNamespace;
-  ARTIFACTS: R2Bucket;
-  SESSION: DurableObjectNamespace;
-  TRADING_AGENT: DurableObjectNamespace;
+  DB: Database.Database;
+  CACHE: KVClient;
+  ARTIFACTS: R2Client;
 
   ALPACA_API_KEY: string;
   ALPACA_API_SECRET: string;
@@ -22,8 +24,4 @@ export interface Env {
   DEFAULT_COOLDOWN_MINUTES: string;
   DEFAULT_MAX_OPEN_POSITIONS: string;
   DEFAULT_APPROVAL_TTL_SECONDS: string;
-}
-
-declare module "cloudflare:workers" {
-  interface Env extends Env {}
 }

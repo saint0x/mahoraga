@@ -1,26 +1,12 @@
-/**
- * TradingAgentDO - Agentic Durable Object trading agent
- * 
- * An LLM-powered trading agent that runs on Cloudflare Workers.
- * Uses OpenAI to analyze signals and make trading decisions.
- * 
- * Features:
- * - StockTwits sentiment monitoring
- * - LLM-powered signal analysis and research
- * - LLM-powered position management
- * - Stop-loss and take-profit
- * - Configurable trading parameters
- * - Dashboard API for monitoring
- */
-
-import { DurableObject } from "cloudflare:workers";
+import fs from "fs";
+import path from "path";
 import OpenAI from "openai";
 import type { Env } from "../env.d";
 import { createAlpacaProviders } from "../providers/alpaca";
 import type { Account, Position, MarketClock } from "../providers/types";
 
 // ============================================================================
-// Types
+// Types (identical to the DO version)
 // ============================================================================
 
 interface AgentConfig {
@@ -107,119 +93,144 @@ const DEFAULT_STATE: AgentState = {
   enabled: false,
 };
 
+const STATE_FILE = path.resolve("./data/agent-state.json");
+
 // ============================================================================
-// TradingAgentDO
+// TradingAgentService (replaces TradingAgentDO)
 // ============================================================================
 
-export class TradingAgentDO extends DurableObject<Env> {
-  private state: AgentState = { ...DEFAULT_STATE };
+export class TradingAgentService {
+  private state: AgentState;
   private openai: OpenAI | null = null;
+  private env: Env;
+  private alarmInterval: ReturnType<typeof setInterval> | null = null;
 
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env);
-    
+  constructor(env: Env) {
+    this.env = env;
+
     if (env.OPENAI_API_KEY) {
       this.openai = new OpenAI({ apiKey: env.OPENAI_API_KEY });
     }
-    
-    this.ctx.blockConcurrencyWhile(async () => {
-      const stored = await this.ctx.storage.get<AgentState>("state");
-      if (stored) {
-        this.state = { ...DEFAULT_STATE, ...stored };
+
+    this.state = this.loadState();
+  }
+
+  private loadState(): AgentState {
+    try {
+      if (fs.existsSync(STATE_FILE)) {
+        const data = JSON.parse(fs.readFileSync(STATE_FILE, "utf-8"));
+        return { ...DEFAULT_STATE, ...data };
       }
-    });
+    } catch {
+      // fall through
+    }
+    return { ...DEFAULT_STATE };
+  }
+
+  private persist(): void {
+    try {
+      fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+      fs.writeFileSync(STATE_FILE, JSON.stringify(this.state, null, 2));
+    } catch (err) {
+      console.error("Failed to persist agent state:", err);
+    }
   }
 
   // ============================================================================
-  // Alarm Handler
+  // Alarm (replaces DO alarm + setAlarm)
   // ============================================================================
 
-  async alarm(): Promise<void> {
-    if (!this.state.enabled) {
-      this.log("System", "alarm_skipped", { reason: "Agent not enabled" });
-      return;
+  private startAlarm(): void {
+    if (this.alarmInterval) return;
+    this.alarmInterval = setInterval(() => {
+      this.alarm().catch((err) =>
+        console.error("Alarm error:", err)
+      );
+    }, 30_000);
+  }
+
+  private stopAlarm(): void {
+    if (this.alarmInterval) {
+      clearInterval(this.alarmInterval);
+      this.alarmInterval = null;
     }
+  }
+
+  private async alarm(): Promise<void> {
+    if (!this.state.enabled) return;
 
     const now = Date.now();
-    
+
     try {
       const alpaca = createAlpacaProviders(this.env);
       const clock = await alpaca.trading.getClock();
-      
+
       if (now - this.state.lastDataGatherRun >= this.state.config.data_poll_interval_ms) {
         await this.runDataGatherer();
         this.state.lastDataGatherRun = now;
       }
-      
+
       if (clock.is_open) {
         if (now - this.state.lastAnalystRun >= this.state.config.analyst_interval_ms) {
           await this.runTradingLogic();
           this.state.lastAnalystRun = now;
         }
       }
-      
-      await this.persist();
+
+      this.persist();
     } catch (error) {
       this.log("System", "alarm_error", { error: String(error) });
     }
-    
-    await this.scheduleNextAlarm();
-  }
-
-  private async scheduleNextAlarm(): Promise<void> {
-    await this.ctx.storage.setAlarm(Date.now() + 30_000);
   }
 
   // ============================================================================
-  // HTTP Handler
+  // HTTP Handler (replaces DO fetch)
   // ============================================================================
 
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const action = url.pathname.slice(1);
+  async handleRequest(
+    path: string,
+    method: string,
+    body?: unknown
+  ): Promise<unknown> {
+    const action = path.startsWith("/") ? path.slice(1) : path;
 
-    try {
-      switch (action) {
-        case "status":
-          return this.handleStatus();
-        case "config":
-          if (request.method === "POST") {
-            return this.handleUpdateConfig(request);
-          }
-          return this.jsonResponse({ config: this.state.config });
-        case "enable":
-          return this.handleEnable();
-        case "disable":
-          return this.handleDisable();
-        case "logs":
-          return this.handleGetLogs(url);
-        case "signals":
-          return this.jsonResponse({ signals: this.state.signalCache });
-        case "research":
-          return this.jsonResponse({ research: this.state.signalResearch });
-        case "costs":
-          return this.jsonResponse({ costs: this.state.costTracker });
-        case "trigger":
-          await this.alarm();
-          return this.jsonResponse({ ok: true, message: "Alarm triggered" });
-        default:
-          return new Response("Not found", { status: 404 });
+    switch (action) {
+      case "status":
+        return this.handleStatus();
+      case "config":
+        if (method === "POST") {
+          return this.handleUpdateConfig(body as Partial<AgentConfig>);
+        }
+        return { config: this.state.config };
+      case "enable":
+        return this.handleEnable();
+      case "disable":
+        return this.handleDisable();
+      case "logs": {
+        const limit = 100;
+        return { logs: this.state.logs.slice(-limit) };
       }
-    } catch (error) {
-      return new Response(
-        JSON.stringify({ error: String(error) }),
-        { status: 500, headers: { "Content-Type": "application/json" } }
-      );
+      case "signals":
+        return { signals: this.state.signalCache };
+      case "research":
+        return { research: this.state.signalResearch };
+      case "costs":
+        return { costs: this.state.costTracker };
+      case "trigger":
+        await this.alarm();
+        return { ok: true, message: "Alarm triggered" };
+      default:
+        throw new Error(`Unknown action: ${action}`);
     }
   }
 
-  private async handleStatus(): Promise<Response> {
+  private async handleStatus(): Promise<unknown> {
     const alpaca = createAlpacaProviders(this.env);
-    
+
     let account: Account | null = null;
     let positions: Position[] = [];
     let clock: MarketClock | null = null;
-    
+
     try {
       [account, positions, clock] = await Promise.all([
         alpaca.trading.getAccount(),
@@ -229,8 +240,8 @@ export class TradingAgentDO extends DurableObject<Env> {
     } catch {
       // Will return null values
     }
-    
-    return this.jsonResponse({
+
+    return {
       enabled: this.state.enabled,
       account,
       positions,
@@ -241,36 +252,29 @@ export class TradingAgentDO extends DurableObject<Env> {
       costTracker: this.state.costTracker,
       lastDataGatherRun: this.state.lastDataGatherRun,
       lastAnalystRun: this.state.lastAnalystRun,
-    });
+    };
   }
 
-  private async handleUpdateConfig(request: Request): Promise<Response> {
-    const body = await request.json() as Partial<AgentConfig>;
+  private handleUpdateConfig(body: Partial<AgentConfig>): unknown {
     this.state.config = { ...this.state.config, ...body };
-    await this.persist();
-    return this.jsonResponse({ ok: true, config: this.state.config });
+    this.persist();
+    return { ok: true, config: this.state.config };
   }
 
-  private async handleEnable(): Promise<Response> {
+  private handleEnable(): unknown {
     this.state.enabled = true;
-    await this.persist();
-    await this.scheduleNextAlarm();
+    this.persist();
+    this.startAlarm();
     this.log("System", "agent_enabled", {});
-    return this.jsonResponse({ ok: true, enabled: true });
+    return { ok: true, enabled: true };
   }
 
-  private async handleDisable(): Promise<Response> {
+  private handleDisable(): unknown {
     this.state.enabled = false;
-    await this.ctx.storage.deleteAlarm();
-    await this.persist();
+    this.stopAlarm();
+    this.persist();
     this.log("System", "agent_disabled", {});
-    return this.jsonResponse({ ok: true, enabled: false });
-  }
-
-  private handleGetLogs(url: URL): Response {
-    const limit = parseInt(url.searchParams.get("limit") || "100");
-    const logs = this.state.logs.slice(-limit);
-    return this.jsonResponse({ logs });
+    return { ok: true, enabled: false };
   }
 
   // ============================================================================
@@ -279,15 +283,15 @@ export class TradingAgentDO extends DurableObject<Env> {
 
   private async runDataGatherer(): Promise<void> {
     this.log("System", "gathering_data", {});
-    
+
     const signals = await this.gatherStockTwits();
     this.state.signalCache = signals;
-    
+
     if (this.openai && signals.length > 0) {
       await this.researchTopSignals(5);
     }
-    
-    this.log("System", "data_gathered", { 
+
+    this.log("System", "data_gathered", {
       signals: signals.length,
       researched: Object.keys(this.state.signalResearch).length,
     });
@@ -295,32 +299,39 @@ export class TradingAgentDO extends DurableObject<Env> {
 
   private async gatherStockTwits(): Promise<Signal[]> {
     const signals: Signal[] = [];
-    
+
     try {
       const trendingRes = await fetch("https://api.stocktwits.com/api/2/trending/symbols.json");
       if (!trendingRes.ok) return [];
-      const trendingData = await trendingRes.json() as { symbols?: Array<{ symbol: string }> };
+      const trendingData = (await trendingRes.json()) as {
+        symbols?: Array<{ symbol: string }>;
+      };
       const trending = trendingData.symbols || [];
-      
+
       for (const sym of trending.slice(0, 15)) {
         try {
-          const streamRes = await fetch(`https://api.stocktwits.com/api/2/streams/symbol/${sym.symbol}.json?limit=30`);
+          const streamRes = await fetch(
+            `https://api.stocktwits.com/api/2/streams/symbol/${sym.symbol}.json?limit=30`
+          );
           if (!streamRes.ok) continue;
-          const streamData = await streamRes.json() as { 
-            messages?: Array<{ entities?: { sentiment?: { basic?: string } } }> 
+          const streamData = (await streamRes.json()) as {
+            messages?: Array<{
+              entities?: { sentiment?: { basic?: string } };
+            }>;
           };
           const messages = streamData.messages || [];
-          
-          let bullish = 0, bearish = 0;
+
+          let bullish = 0,
+            bearish = 0;
           for (const msg of messages) {
             const sentiment = msg.entities?.sentiment?.basic;
             if (sentiment === "Bullish") bullish++;
             else if (sentiment === "Bearish") bearish++;
           }
-          
+
           const total = messages.length;
           const score = total > 0 ? (bullish - bearish) / total : 0;
-          
+
           if (total >= 5) {
             signals.push({
               symbol: sym.symbol,
@@ -332,7 +343,7 @@ export class TradingAgentDO extends DurableObject<Env> {
               reason: `StockTwits: ${bullish}B/${bearish}b (${(score * 100).toFixed(0)}%)`,
             });
           }
-          
+
           await this.sleep(200);
         } catch {
           continue;
@@ -341,7 +352,7 @@ export class TradingAgentDO extends DurableObject<Env> {
     } catch (error) {
       this.log("StockTwits", "error", { message: String(error) });
     }
-    
+
     return signals;
   }
 
@@ -388,7 +399,11 @@ Respond with JSON only:
       const response = await this.openai.chat.completions.create({
         model: this.state.config.llm_model,
         messages: [
-          { role: "system", content: "You are a skeptical stock analyst. Be cautious of hype. Output valid JSON only." },
+          {
+            role: "system",
+            content:
+              "You are a skeptical stock analyst. Be cautious of hype. Output valid JSON only.",
+          },
           { role: "user", content: prompt },
         ],
         max_tokens: 300,
@@ -400,7 +415,9 @@ Respond with JSON only:
       }
 
       const content = response.choices[0]?.message?.content || "{}";
-      const analysis = JSON.parse(content.replace(/```json\n?|```/g, "").trim()) as {
+      const analysis = JSON.parse(
+        content.replace(/```json\n?|```/g, "").trim()
+      ) as {
         verdict: "BUY" | "SKIP" | "WAIT";
         confidence: number;
         reasoning: string;
@@ -434,7 +451,7 @@ Respond with JSON only:
 
   private async researchTopSignals(limit: number): Promise<void> {
     const candidates = this.state.signalCache
-      .filter(s => s.sentiment >= this.state.config.min_sentiment_score)
+      .filter((s) => s.sentiment >= this.state.config.min_sentiment_score)
       .sort((a, b) => b.sentiment - a.sentiment)
       .slice(0, limit);
 
@@ -444,15 +461,14 @@ Respond with JSON only:
     }
   }
 
-  private async analyzePosition(position: Position): Promise<{
-    action: "HOLD" | "SELL";
-    confidence: number;
-    reasoning: string;
-  } | null> {
+  private async analyzePosition(
+    position: Position
+  ): Promise<{ action: "HOLD" | "SELL"; confidence: number; reasoning: string } | null> {
     if (!this.openai) return null;
 
-    const plPct = (position.unrealized_pl / (position.market_value - position.unrealized_pl)) * 100;
-    const currentSignal = this.state.signalCache.find(s => s.symbol === position.symbol);
+    const plPct =
+      (position.unrealized_pl / (position.market_value - position.unrealized_pl)) * 100;
+    const currentSignal = this.state.signalCache.find((s) => s.symbol === position.symbol);
 
     const prompt = `Analyze this position and recommend HOLD or SELL:
 
@@ -462,9 +478,11 @@ CURRENT P&L: ${plPct >= 0 ? "+" : ""}${plPct.toFixed(2)}%
 MARKET VALUE: $${position.market_value.toFixed(2)}
 CURRENT PRICE: $${position.current_price}
 
-CURRENT SENTIMENT: ${currentSignal 
-  ? `${(currentSignal.sentiment * 100).toFixed(0)}% bullish (${currentSignal.volume} messages)`
-  : "No recent data"}
+CURRENT SENTIMENT: ${
+      currentSignal
+        ? `${(currentSignal.sentiment * 100).toFixed(0)}% bullish (${currentSignal.volume} messages)`
+        : "No recent data"
+    }
 
 RULES:
 - Take profit target: ${this.state.config.take_profit_pct}%
@@ -486,7 +504,11 @@ Respond with JSON only:
       const response = await this.openai.chat.completions.create({
         model: this.state.config.llm_model,
         messages: [
-          { role: "system", content: "You are a position manager. Protect profits and cut losses. Output valid JSON only." },
+          {
+            role: "system",
+            content:
+              "You are a position manager. Protect profits and cut losses. Output valid JSON only.",
+          },
           { role: "user", content: prompt },
         ],
         max_tokens: 200,
@@ -498,7 +520,9 @@ Respond with JSON only:
       }
 
       const content = response.choices[0]?.message?.content || "{}";
-      const analysis = JSON.parse(content.replace(/```json\n?|```/g, "").trim()) as {
+      const analysis = JSON.parse(
+        content.replace(/```json\n?|```/g, "").trim()
+      ) as {
         action: "HOLD" | "SELL";
         confidence: number;
         reasoning: string;
@@ -512,7 +536,10 @@ Respond with JSON only:
 
       return analysis;
     } catch (error) {
-      this.log("Research", "position_error", { symbol: position.symbol, message: String(error) });
+      this.log("Research", "position_error", {
+        symbol: position.symbol,
+        message: String(error),
+      });
       return null;
     }
   }
@@ -523,28 +550,31 @@ Respond with JSON only:
 
   private async runTradingLogic(): Promise<void> {
     const alpaca = createAlpacaProviders(this.env);
-    
+
     const [account, positions, clock] = await Promise.all([
       alpaca.trading.getAccount(),
       alpaca.trading.getPositions(),
       alpaca.trading.getClock(),
     ]);
-    
+
     if (!account || !clock.is_open) {
-      this.log("System", "trading_skipped", { reason: "Account unavailable or market closed" });
+      this.log("System", "trading_skipped", {
+        reason: "Account unavailable or market closed",
+      });
       return;
     }
-    
-    const heldSymbols = new Set(positions.map(p => p.symbol));
+
+    const heldSymbols = new Set(positions.map((p) => p.symbol));
 
     for (const pos of positions) {
-      const plPct = (pos.unrealized_pl / (pos.market_value - pos.unrealized_pl)) * 100;
-      
+      const plPct =
+        (pos.unrealized_pl / (pos.market_value - pos.unrealized_pl)) * 100;
+
       if (plPct >= this.state.config.take_profit_pct) {
         await this.executeSell(alpaca, pos.symbol, `Take profit at +${plPct.toFixed(1)}%`);
         continue;
       }
-      
+
       if (plPct <= -this.state.config.stop_loss_pct) {
         await this.executeSell(alpaca, pos.symbol, `Stop loss at ${plPct.toFixed(1)}%`);
         continue;
@@ -564,21 +594,26 @@ Respond with JSON only:
     }
 
     const buyOpportunities = Object.values(this.state.signalResearch)
-      .filter(r => r.verdict === "BUY")
-      .filter(r => r.confidence >= this.state.config.min_analyst_confidence)
-      .filter(r => !heldSymbols.has(r.symbol))
-      .filter(r => Date.now() - r.timestamp < 600_000)
+      .filter((r) => r.verdict === "BUY")
+      .filter((r) => r.confidence >= this.state.config.min_analyst_confidence)
+      .filter((r) => !heldSymbols.has(r.symbol))
+      .filter((r) => Date.now() - r.timestamp < 600_000)
       .sort((a, b) => b.confidence - a.confidence);
 
-    this.log("System", "buy_opportunities", { 
+    this.log("System", "buy_opportunities", {
       count: buyOpportunities.length,
-      symbols: buyOpportunities.map(o => o.symbol),
+      symbols: buyOpportunities.map((o) => o.symbol),
     });
 
     for (const opportunity of buyOpportunities.slice(0, 1)) {
       if (positions.length >= this.state.config.max_positions) break;
 
-      const result = await this.executeBuy(alpaca, opportunity.symbol, opportunity.confidence, account);
+      const result = await this.executeBuy(
+        alpaca,
+        opportunity.symbol,
+        opportunity.confidence,
+        account
+      );
       if (result) {
         heldSymbols.add(opportunity.symbol);
         break;
@@ -597,12 +632,12 @@ Respond with JSON only:
       account.cash * (sizePct / 100) * confidence,
       this.state.config.max_position_value
     );
-    
+
     if (positionSize < 100) {
       this.log("Executor", "buy_skipped", { symbol, reason: "Position too small" });
       return false;
     }
-    
+
     try {
       const order = await alpaca.trading.createOrder({
         symbol,
@@ -611,10 +646,10 @@ Respond with JSON only:
         type: "market",
         time_in_force: "day",
       });
-      
-      this.log("Executor", "buy_executed", { 
-        symbol, 
-        status: order.status, 
+
+      this.log("Executor", "buy_executed", {
+        symbol,
+        status: order.status,
         size: positionSize,
         confidence,
       });
@@ -650,10 +685,10 @@ Respond with JSON only:
       "gpt-4o": { input: 2.5, output: 10 },
       "gpt-4o-mini": { input: 0.15, output: 0.6 },
     };
-    
+
     const rates = pricing[this.state.config.llm_model] ?? pricing["gpt-4o-mini"]!;
     const cost = (tokensIn * rates.input + tokensOut * rates.output) / 1_000_000;
-    
+
     this.state.costTracker.total_usd += cost;
     this.state.costTracker.calls++;
     this.state.costTracker.tokens_in += tokensIn;
@@ -668,50 +703,15 @@ Respond with JSON only:
       ...details,
     };
     this.state.logs.push(entry);
-    
+
     if (this.state.logs.length > 500) {
       this.state.logs = this.state.logs.slice(-500);
     }
-    
+
     console.log(`[${entry.timestamp}] [${agent}] ${action}`, JSON.stringify(details));
   }
 
-  private async persist(): Promise<void> {
-    await this.ctx.storage.put("state", this.state);
-  }
-
-  private jsonResponse(data: unknown): Response {
-    return new Response(JSON.stringify(data, null, 2), {
-      headers: { "Content-Type": "application/json" },
-    });
-  }
-
   private sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-export function getTradingAgentStub(env: Env): DurableObjectStub {
-  const id = env.TRADING_AGENT.idFromName("main");
-  return env.TRADING_AGENT.get(id);
-}
-
-export async function getTradingAgentStatus(env: Env): Promise<unknown> {
-  const stub = getTradingAgentStub(env);
-  const response = await stub.fetch(new Request("http://agent/status"));
-  return response.json();
-}
-
-export async function enableTradingAgent(env: Env): Promise<void> {
-  const stub = getTradingAgentStub(env);
-  await stub.fetch(new Request("http://agent/enable"));
-}
-
-export async function disableTradingAgent(env: Env): Promise<void> {
-  const stub = getTradingAgentStub(env);
-  await stub.fetch(new Request("http://agent/disable"));
 }

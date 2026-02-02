@@ -1,14 +1,41 @@
+interface CacheEntry {
+  value: string;
+  expiresAt: number | null;
+}
+
 export class KVClient {
-  constructor(private kv: KVNamespace) {}
+  private store = new Map<string, CacheEntry>();
+  private cleanupTimer: ReturnType<typeof setInterval>;
+
+  constructor() {
+    this.cleanupTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [key, entry] of this.store) {
+        if (entry.expiresAt && now > entry.expiresAt) {
+          this.store.delete(key);
+        }
+      }
+    }, 60_000);
+  }
 
   async get<T = unknown>(key: string): Promise<T | null> {
-    const value = await this.kv.get(key, "text");
-    if (value === null) return null;
-    return JSON.parse(value) as T;
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt && Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return null;
+    }
+    return JSON.parse(entry.value) as T;
   }
 
   async getString(key: string): Promise<string | null> {
-    return this.kv.get(key, "text");
+    const entry = this.store.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt && Date.now() > entry.expiresAt) {
+      this.store.delete(key);
+      return null;
+    }
+    return entry.value;
   }
 
   async set<T = unknown>(
@@ -16,11 +43,10 @@ export class KVClient {
     value: T,
     ttlSeconds?: number
   ): Promise<void> {
-    const options: KVNamespacePutOptions = {};
-    if (ttlSeconds) {
-      options.expirationTtl = ttlSeconds;
-    }
-    await this.kv.put(key, JSON.stringify(value), options);
+    this.store.set(key, {
+      value: JSON.stringify(value),
+      expiresAt: ttlSeconds ? Date.now() + ttlSeconds * 1000 : null,
+    });
   }
 
   async setString(
@@ -28,20 +54,19 @@ export class KVClient {
     value: string,
     ttlSeconds?: number
   ): Promise<void> {
-    const options: KVNamespacePutOptions = {};
-    if (ttlSeconds) {
-      options.expirationTtl = ttlSeconds;
-    }
-    await this.kv.put(key, value, options);
+    this.store.set(key, {
+      value,
+      expiresAt: ttlSeconds ? Date.now() + ttlSeconds * 1000 : null,
+    });
   }
 
   async delete(key: string): Promise<void> {
-    await this.kv.delete(key);
+    this.store.delete(key);
   }
 
   async list(prefix?: string): Promise<string[]> {
-    const result = await this.kv.list({ prefix });
-    return result.keys.map((k) => k.name);
+    const keys = [...this.store.keys()];
+    return prefix ? keys.filter((k) => k.startsWith(prefix)) : keys;
   }
 
   async getOrSet<T>(
@@ -53,13 +78,17 @@ export class KVClient {
     if (cached !== null) {
       return cached;
     }
-
     const value = await factory();
     await this.set(key, value, ttlSeconds);
     return value;
   }
+
+  destroy(): void {
+    clearInterval(this.cleanupTimer);
+    this.store.clear();
+  }
 }
 
-export function createKVClient(kv: KVNamespace): KVClient {
-  return new KVClient(kv);
+export function createKVClient(): KVClient {
+  return new KVClient();
 }

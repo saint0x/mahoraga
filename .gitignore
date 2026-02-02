@@ -54,6 +54,12 @@ dashboard/*.log
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+data/*.db
+data/artifacts/
+data/agent-state.json
 .mf/
 .miniflare/
 

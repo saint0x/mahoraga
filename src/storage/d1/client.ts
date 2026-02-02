@@ -1,39 +1,39 @@
-
+import Database from "better-sqlite3";
 
 export class D1Client {
-  constructor(private db: D1Database) {}
+  constructor(private db: Database.Database) {}
 
   async execute<T = unknown>(
     query: string,
     params: unknown[] = []
   ): Promise<T[]> {
-    const result = await this.db
-      .prepare(query)
-      .bind(...params)
-      .all<T>();
-    return result.results;
+    return this.db.prepare(query).all(...params) as T[];
   }
 
   async executeOne<T = unknown>(
     query: string,
     params: unknown[] = []
   ): Promise<T | null> {
-    const result = await this.db
-      .prepare(query)
-      .bind(...params)
-      .first<T>();
-    return result;
+    return (this.db.prepare(query).get(...params) as T) ?? null;
   }
 
-  async run(query: string, params: unknown[] = []): Promise<D1Result> {
-    return this.db.prepare(query).bind(...params).run();
+  async run(
+    query: string,
+    params: unknown[] = []
+  ): Promise<{ meta: { changes: number } }> {
+    const result = this.db.prepare(query).run(...params);
+    return { meta: { changes: result.changes } };
   }
 
-  async batch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
-    return this.db.batch(statements);
+  async batch(
+    statements: Array<{ sql: string; params: unknown[] }>
+  ): Promise<unknown[]> {
+    return this.db.transaction(() =>
+      statements.map((s) => this.db.prepare(s.sql).run(...s.params))
+    )();
   }
 
-  prepare(query: string): D1PreparedStatement {
+  prepare(query: string) {
     return this.db.prepare(query);
   }
 }
@@ -135,6 +135,6 @@ export interface StructuredEventRow {
   created_at: string;
 }
 
-export function createD1Client(db: D1Database): D1Client {
+export function createD1Client(db: Database.Database): D1Client {
   return new D1Client(db);
 }

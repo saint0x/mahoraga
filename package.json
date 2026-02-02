@@ -1,16 +1,16 @@
 {
   "name": "mahoraga",
-  "version": "0.1.0",
-  "description": "Cloudflare Workers MCP server for autonomous stock trading with Alpaca",
+  "version": "0.2.0",
+  "description": "Local Node.js MCP server for autonomous stock trading with Alpaca",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "predev": "lsof -ti:8787 -ti:3001 -ti:3000 | xargs kill -9 2>/dev/null || true",
+    "dev": "npx concurrently -k -n mcp,agent,ui -c blue,yellow,green \"npx tsx watch src/server.ts\" \"sleep 3 && node agent-v1.mjs\" \"sleep 5 && cd dashboard && npx vite\"",
+    "dev:backend": "tsx watch src/server.ts",
+    "dev:dashboard": "npm run dev --prefix dashboard",
+    "start": "tsx src/server.ts",
     "build": "tsc",
-    "deploy": "wrangler deploy",
-    "deploy:production": "wrangler deploy --env production",
-    "db:migrate": "wrangler d1 migrations apply mahoraga-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply mahoraga-db --remote",
-    "db:studio": "wrangler d1 execute mahoraga-db --local --command 'SELECT 1'",
+    "db:migrate": "tsx src/migrate.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/",
     "test": "vitest",
@@ -18,16 +18,23 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "agents": "^0.0.74",
+    "better-sqlite3": "^11.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.0",
+    "express": "^4.21.0",
+    "node-cron": "^3.0.3",
     "openai": "^6.16.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20241218.0",
+    "@types/better-sqlite3": "^7.6.8",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
     "@types/node": "^22.10.2",
+    "@types/node-cron": "^3.0.11",
+    "tsx": "^4.19.0",
     "typescript": "^5.7.2",
-    "vitest": "^2.1.8",
-    "wrangler": "^4.61.1"
+    "vitest": "^2.1.8"
   },
   "engines": {
     "node": ">=18.0.0"
